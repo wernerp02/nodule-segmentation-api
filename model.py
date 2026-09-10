@@ -93,7 +93,9 @@ if __name__ == "__main__":
     import sys
     import torch, yaml
 
-    cfg_path = sys.argv[1] if len(sys.argv) > 1 else "configs/fine_nodule.yaml"
+    if len(sys.argv) < 2:
+        sys.exit("usage: python model.py <config.yaml>  (e.g. a downloaded HF config)")
+    cfg_path = sys.argv[1]
     cfg = yaml.safe_load(open(cfg_path))["model"]
     model = build_model(cfg)
     print(f"name: {cfg.get('name', 'segresnet')}")

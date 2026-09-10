@@ -63,7 +63,12 @@ def load_config(path):
 
 def load_weights(model, path):
     """Load a state_dict into `model`, tolerating both flat and wrapped formats."""
-    ck = torch.load(path, map_location="cpu", weights_only=False)
+    try:
+        ck = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        # older checkpoints may carry non-tensor objects; fall back only for
+        # weights you trust (the pinned public repos qualify)
+        ck = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(ck, dict) and ("model_state_dict" in ck or "model" in ck):
         state = ck.get("model_state_dict", ck.get("model"))
     else:
@@ -99,19 +104,20 @@ def run_roi(model, ct3d, device, roi_size=256, batch_size=32):
     interpolation; we reproduce the exact preprocessing here.
     """
     H, W, D = ct3d.shape
+    size = (roi_size, roi_size) if isinstance(roi_size, int) else tuple(roi_size)
 
-    # (D, 1, H, W) — one channel-first slice per axial position
+    # (D, 1, H, W) — one channel-first slice per axial position (kept on CPU;
+    # chunks move to the device inside the loop so GPU memory scales with
+    # batch_size, not with D)
     slices = torch.from_numpy(ct3d).permute(2, 0, 1).unsqueeze(1).float()
 
-    # Resize slices to the model's native (256, 256)
-    slices_small = F.interpolate(
-        slices, size=(roi_size, roi_size),
-        mode="bilinear", align_corners=False,
-    ).to(device)
-
-    masks_small = torch.empty(D, 1, roi_size, roi_size, dtype=torch.bool, device=device)
+    masks_small = torch.empty(D, 1, *size, dtype=torch.bool, device=device)
     for i in range(0, D, batch_size):
-        logits = model(slices_small[i:i + batch_size])
+        chunk = F.interpolate(
+            slices[i:i + batch_size], size=size,
+            mode="bilinear", align_corners=False,
+        ).to(device)
+        logits = model(chunk)
         masks_small[i:i + batch_size] = torch.sigmoid(logits) > 0.5
 
     # Resize per-slice masks back to (H, W) via nearest — binary → binary
@@ -126,7 +132,7 @@ def compute_bbox(mask3d, padding, min_lung_voxels=1000):
     """(H, W, D) uint8 → (h0, h1, w0, w1, d0, d1) axis-aligned bbox with padding."""
     n = int(mask3d.sum())
     if n < min_lung_voxels:
-        sys.exit(f"ROI model predicted only {n} lung voxels — too little to derive a bbox")
+        raise ValueError(f"ROI model predicted only {n} lung voxels — too little to derive a bbox")
     idx = np.argwhere(mask3d > 0)
     lo = idx.min(axis=0)
     hi = idx.max(axis=0) + 1
@@ -145,14 +151,15 @@ def run_joint(model, ct3d, device, size=256):
     (no bbox crop); we mirror that preprocessing exactly.
     """
     H, W, D = ct3d.shape
+    tsize = (size, size, size) if isinstance(size, int) else tuple(size)
     x = torch.from_numpy(ct3d).unsqueeze(0).unsqueeze(0).float()      # (1, 1, H, W, D)
-    x = F.interpolate(x, size=(size, size, size),
+    x = F.interpolate(x, size=tsize,
                       mode="trilinear", align_corners=False).to(device)
 
     logits = model(x)                                    # (1, 3, s, s, s)
     pred_small = logits.argmax(dim=1, keepdim=True).float()   # (1, 1, s, s, s)
     pred_full = F.interpolate(pred_small, size=(H, W, D),
-                              mode="nearest").squeeze().to(torch.uint8).cpu().numpy()
+                              mode="nearest")[0, 0].to(torch.uint8).cpu().numpy()
     return pred_full
 
 
@@ -167,16 +174,19 @@ def run_nodule(model, ct3d, bbox, device, nod_size=256):
     crop = ct3d[h0:h1, w0:w1, d0:d1]                  # (h, w, d)
     ch, cw, cd = crop.shape
 
+    tsize = (nod_size, nod_size, nod_size) if isinstance(nod_size, int) else tuple(nod_size)
     x = torch.from_numpy(crop).unsqueeze(0).unsqueeze(0).float()   # (1, 1, h, w, d)
-    x = F.interpolate(x, size=(nod_size, nod_size, nod_size),
+    x = F.interpolate(x, size=tsize,
                       mode="trilinear", align_corners=False).to(device)
 
     logits = model(x)                                   # (1, 2, s, s, s)
     pred_small = logits.argmax(dim=1, keepdim=True).float()  # (1, 1, s, s, s)
 
-    # Resize prediction back to the crop's native shape via nearest
+    # Resize prediction back to the crop's native shape via nearest.
+    # Index [0, 0] instead of squeeze(): a degenerate crop with a size-1
+    # axis must keep its shape.
     pred_bbox = F.interpolate(pred_small, size=(ch, cw, cd),
-                              mode="nearest").squeeze().to(torch.uint8).cpu().numpy()
+                              mode="nearest")[0, 0].to(torch.uint8).cpu().numpy()
 
     H, W, D = ct3d.shape
     full = np.zeros((H, W, D), dtype=np.uint8)
@@ -241,7 +251,7 @@ def main():
         print(f"joint:   {joint_cfg['model'].get('name', 'segresnet')}  "
               f"({sum(p.numel() for p in joint_model.parameters())/1e6:.1f} M params)", flush=True)
 
-        label_mask = run_joint(joint_model, ct3d, device, size=joint_size[0])
+        label_mask = run_joint(joint_model, ct3d, device, size=joint_size)
         n_lung   = int((label_mask == 1).sum())
         n_nodule = int((label_mask == 2).sum())
         n_total  = int(label_mask.size)
@@ -281,7 +291,7 @@ def main():
           f"({sum(p.numel() for p in roi_model.parameters())/1e6:.1f} M params)", flush=True)
 
     lung_mask = run_roi(roi_model, ct3d, device,
-                        roi_size=roi_size[0], batch_size=args.roi_batch)
+                        roi_size=roi_size, batch_size=args.roi_batch)
     print(f"         lung voxels predicted: {int(lung_mask.sum()):,}  "
           f"({100 * lung_mask.mean():.2f} % of volume)", flush=True)
 
@@ -291,7 +301,10 @@ def main():
         torch.cuda.empty_cache()
 
     # Bbox derivation.
-    bbox = compute_bbox(lung_mask, padding=args.bbox_padding)
+    try:
+        bbox = compute_bbox(lung_mask, padding=args.bbox_padding)
+    except ValueError as e:
+        sys.exit(str(e))
     h0, h1, w0, w1, d0, d1 = bbox
     print(f"bbox:    h[{h0}:{h1}] w[{w0}:{w1}] d[{d0}:{d1}]  "
           f"crop shape=({h1-h0}, {w1-w0}, {d1-d0})", flush=True)
@@ -304,7 +317,7 @@ def main():
     print(f"nodule:  {nod_cfg['model'].get('name', 'segresnet')}  "
           f"({sum(p.numel() for p in nod_model.parameters())/1e6:.1f} M params)", flush=True)
 
-    nodule_mask = run_nodule(nod_model, ct3d, bbox, device, nod_size=nod_size[0])
+    nodule_mask = run_nodule(nod_model, ct3d, bbox, device, nod_size=nod_size)
     print(f"         nodule voxels predicted: {int(nodule_mask.sum()):,}  "
           f"({100 * nodule_mask.mean():.4f} % of volume)", flush=True)
 

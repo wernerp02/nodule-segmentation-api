@@ -16,7 +16,7 @@ model pairing:
 
 | Stage | Repo | Test mIoU |
 |---|---|---|
-| ROI (2D lung) | [`szabopeter/roi-swinunetr-2d`](https://huggingface.co/szabopeter/roi-swinunetr-2d) | 0.985 |
+| ROI (2D lung) | [`szabopeter/roi-swinunetr-2d`](https://huggingface.co/szabopeter/roi-swinunetr-2d) | 0.983 |
 | Nodule (3D)   | [`szabopeter/nodule-dynunet-3d`](https://huggingface.co/szabopeter/nodule-dynunet-3d) | 0.759 |
 
 Both are public — no HuggingFace token required.
@@ -77,6 +77,15 @@ notes](#deployment-notes)).
 | `ROI_DIR` | Path to a local directory containing `model.pth` + `config.yaml` for the ROI model. Overrides the HuggingFace download. |
 | `NODULE_DIR` | Same, for the nodule model. |
 | `HF_TOKEN` | Only needed if you point at a *private* HuggingFace repo. The default public repos require no token. |
+| `ROI_REPO` / `NODULE_REPO` | Override the HuggingFace repo ids. |
+| `ROI_REVISION` / `NODULE_REVISION` | Pin a HF revision (branch/tag/commit, default `main`). Pin a commit hash to freeze the served model — otherwise a new upload to the repo silently changes behaviour. |
+| `DEVICE` | Force `cuda` or `cpu` (default: `cuda` if available, silent CPU fallback otherwise). |
+| `BBOX_PADDING` | Lung-bbox padding in voxels (default 20). |
+| `ROI_BATCH` | ROI slices per forward pass (default 32). |
+| `MIN_LUNG_VOXELS` | Minimum predicted lung voxels for bbox derivation (default 1000); below it `/predict` returns 422. |
+| `MAX_UPLOAD_MB` | Reject uploads larger than this (default 512, HTTP 413). |
+| `API_KEY` | When set, clients must send it as the `X-API-Key` header (401 otherwise). Unset = no auth. |
+| `CORS_ORIGINS` | Comma-separated origins to allow. Unset = CORS disabled. |
 
 Example — pointing at a locally cached lighter nodule model to reduce
 VRAM pressure:
@@ -92,7 +101,7 @@ NODULE_DIR=./ckpts/nodule_small uvicorn server:app --host 0.0.0.0 --port 8000
 | Method | Path | Description |
 |---|---|---|
 | GET | `/` | Service + loaded model info (device, HF repos, params) |
-| GET | `/health` | Liveness probe — `{"status": "ok"}` when the models are loaded |
+| GET | `/health` | Readiness probe — HTTP 200 `{"status": "ok"}` when the models are loaded, HTTP 503 (`loading` / `error` + detail) otherwise |
 | POST | `/predict` | Full pipeline. Body: multipart form, field `file` = one `.npz` |
 | GET | `/docs` | Auto-generated Swagger UI (FastAPI default) |
 
@@ -173,7 +182,7 @@ Metadata in the HTTP response headers (see [Endpoints](#endpoints)).
 ## Model options
 
 The default DynUNet nodule model gives the paper's best test-set
-metrics but has ~4 GB of peak activations at 256³. On memory-tight
+metrics but has ~6 GB of peak activations at 256³. On memory-tight
 GPUs you can swap to the lighter SegResNet-small:
 
 | Nodule model | HF repo | Params | Peak VRAM (256³, fp32) | Test mIoU | Test Dice (micro) |
@@ -186,19 +195,31 @@ Swap via the `NODULE_DIR` env var (see [Environment variables](#environment-vari
 
 ## Deployment notes
 
-- **Model loading is one-shot at startup**, so the first request after
-  boot is instant — but the boot itself waits for the models to
-  download (first time) and load onto the device.
+- **Model loading is one-shot at startup**; the boot itself waits for
+  the models to download (first time) and load onto the device. The
+  very first `/predict` still pays a one-off CUDA-context/cuDNN
+  warm-up of a few seconds; subsequent requests are steady-state.
 - **GPU is strongly recommended.** A single 340×340×304 volume takes
   ~4 s end-to-end on an RTX-class GPU with the default DynUNet, and
   60+ seconds on CPU. CPU also uses substantial RAM (~10 GB peak) at
   256³ inference and may be OOM-killed on tight machines.
 - **Peak VRAM is set by the nodule model**, not the ROI model. The 2D
   SwinUNETR ROI stage runs slice-batches (~256²) that fit in <200 MB.
-- **Concurrency**: uvicorn's async handling is fine for I/O, but
-  the actual inference is CUDA/CPU-bound and holds the GIL. For
-  throughput, scale out with multiple uvicorn workers (`--workers N`)
-  — each loads its own copy of the models, so watch VRAM.
+- **Concurrency**: `/predict` runs on the threadpool and inference is
+  serialized with an internal lock (the models are shared), so one slow
+  request no longer blocks `/health`. For throughput, scale out with
+  multiple uvicorn workers (`--workers N`) — each loads its own copy of
+  the models, so watch VRAM.
+- **Error responses**: 400 malformed input · 401 bad/missing API key ·
+  413 upload too large · 422 too few lung voxels for a bbox ·
+  500 inference error (sanitized; full traceback only in the server
+  log) · 503 models not loaded (body carries the startup error).
+- **Security defaults**: no auth and no CORS unless `API_KEY` /
+  `CORS_ORIGINS` are set, and no rate limiting at all — do not expose
+  the service on a public interface without a reverse proxy in front.
+- **CLI alternative**: `inference.py` runs the same two-stage pipeline
+  (and additionally a single-model 3-class joint pipeline via
+  `--joint-dir`) offline, without the HTTP layer — see its `--help`.
 - **No batching**: each `POST /predict` runs the pipeline on a single
   volume. If you need throughput on many small CTs, front the service
   with a queue rather than trying to batch inside a single request.
